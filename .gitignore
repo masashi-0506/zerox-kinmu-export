@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.test-deps/
+tests/sample-output/
+tests/.chrome-test/
+output/
