@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextlib
+import importlib.util
 import json
 import logging
 import math
@@ -445,6 +446,10 @@ def build(client, division, months, now, roles, diagnostics=None):
         for ym, v in got.items():
             store.save_month(conn, ym, v["persons"], [], v["period"], at, "kot")
             store.save_days(conn, ym, v["days"])
+            # アプリ 0.38.1 から、予定の数え方の印の無い月は判定に使わない。ここで読んだ月は新しい数え方なので印を付ける。
+            if importlib.util.find_spec("kintai.sched_calc"):
+                from kintai import sched_calc
+                sched_calc.mark(conn, ym)
         # 最も古い月を基準にしても、読んだ印を捨てない。
         for key, marks in ((rest.PERIOD_META, {m: v["uniform"] for m, v in got.items()}),
                            (kinmu.DAILY_META, {m: 1 for m in got})):
