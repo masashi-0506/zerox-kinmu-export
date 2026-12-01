@@ -40,6 +40,8 @@ def transport(method, url, headers):
         end = calendar.monthrange(int(ym[:4]), int(ym[5:]))[1]
         value = [dict(employeeKey=str(i), startDate=ym + "-01", endDate=f"{ym}-{end:02d}",
                       assigned=420, unassigned=0, workingdayCount=1) for i in range(1, 13) if i != 3]
+    elif path == "/daily-workings/timerecord":
+        value = []
     elif path in ("/daily-workings", "/daily-schedules"):
         day = parse_qs(u.query)["start"][0]
         value = []

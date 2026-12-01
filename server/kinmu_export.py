@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 # -I では PYTHONPATH が無効になるため、指定されたサーバーのコードだけを加える。
 if __name__ == "__main__" and sys.flags.isolated:
@@ -55,8 +55,74 @@ def role_snapshot(months, path="/var/lib/zerox-kintai/kintai.sqlite3"):
     return result
 
 
+def work_blocks(item, kind):
+    """日付つきの勤務と休憩を写す。時間の場所が分からなければ推測しない。"""
+    if item is None:
+        return None
+    try:
+        def at(value):
+            t = datetime.fromisoformat(value)
+            if t.tzinfo is None:
+                raise ValueError()
+            return t.astimezone(timezone(timedelta(hours=9)))
+        if kind == "plan":
+            a, b = item.get("clockInSchedule"), item.get("clockOutSchedule")
+            if not a and not b:
+                return []
+            start, end = at(a), at(b)
+            breaks = item.get("breakSchedule") or []
+            if not isinstance(breaks, list):
+                return None
+            pauses = [(at(x["start"]), at(x["end"])) for x in breaks]
+            blocks = [(start, end)]
+        else:
+            if number(item.get("totalWork")) == 0:
+                return []
+            if item.get("isError") or number(item.get("totalWork")) is None:
+                return None
+            records = item.get("timeRecord")
+            if not isinstance(records, list) or not records:
+                return None
+            blocks, pauses = [], []
+            start = pause = None
+            for r in sorted(records, key=lambda r: at(r["time"])):
+                t, code = at(r["time"]), str(r["code"])
+                if code == "1" and start is None:
+                    start = t
+                elif code == "2" and start is not None and pause is None:
+                    blocks.append((start, t))
+                    start = None
+                elif code == "3" and start is not None and pause is None:
+                    pause = t
+                elif code == "4" and pause is not None:
+                    pauses.append((pause, t))
+                    pause = None
+                else:
+                    return None
+            if start is not None or pause is not None or not blocks:
+                return None
+        for a, b in blocks:
+            if b <= a or b - a > timedelta(hours=48):
+                return None
+        for a, b in sorted(pauses):
+            if b <= a or not any(s <= a < b <= e for s, e in blocks):
+                return None
+            revised = []
+            for s, e in blocks:
+                if s <= a < b <= e:
+                    revised.extend((x, y) for x, y in ((s, a), (b, e)) if x < y)
+                else:
+                    revised.append((s, e))
+            blocks = revised
+        if kind == "actual" and abs(sum((b-a).total_seconds()/60 for a,b in blocks) - number(item["totalWork"])) > 0.01:
+            return None
+        return [{"start": a.isoformat(), "end": b.isoformat()} for a, b in blocks]
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return None
+
+
 def read_month(client, ym, employees, divisions, today, division="2000"):
-    """許された4つの道だけを読む。読めない時間は別に印を残す。"""
+    """許された5つの道だけを読む。読めない時間は別に印を残す。"""
     from kintai import fetch, report, rest
     monthly = client.get(f"/monthly-workings/{ym}")
     cost = client.get(f"/monthly-workings/cost/{ym}")
@@ -75,6 +141,21 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
         raise ValueError("月報の期間")
     daily = client.get("/daily-workings", {"start": start, "end": end})
     schedules = client.get("/daily-schedules", {"start": start, "end": end})
+    # 日付をまたぐ打刻を結ぶため、翌日まで読む。GET以外は使わない。
+    punches = client.get("/daily-workings/timerecord", {"start": start, "end": (date.fromisoformat(end)+timedelta(days=1)).isoformat()})
+    if not isinstance(punches, list):
+        raise ValueError("打刻の形")
+    events = {}
+    for outer in punches:
+        if not isinstance(outer, dict) or not isinstance(outer.get("dailyWorkings"), list):
+            raise ValueError("打刻の形")
+        for person in outer["dailyWorkings"]:
+            if not isinstance(person, dict) or not isinstance(person.get("timeRecord"), list):
+                raise ValueError("打刻の形")
+            for record in person["timeRecord"]:
+                if not isinstance(record, dict):
+                    raise ValueError("打刻の形")
+                events.setdefault(person.get("employeeKey"), []).append(record)
     bad = {"plan": set(), "actual": set()}
     for response, inner, kind in ((daily, "dailyWorkings", "actual"), (schedules, "dailySchedules", "plan")):
         # まず構造だけを確かめる。値の不明は0とせず後で戻す。
@@ -101,6 +182,30 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
             raise ValueError("日ごとの確かめ")
     plans = report.flatten_days(schedules)
     works = report.flatten_days(daily)
+    # 退勤が翌日の答えにあっても、出勤した日の勤務として持つ。
+    for work in works:
+        if "timeRecord" in work:
+            continue
+        records = events.get(work["employeeKey"], [])
+        try:
+            ordered = sorted(records, key=lambda r: datetime.fromisoformat(r["time"]))
+            groups, current = [], []
+            for record in ordered:
+                code = str(record.get("code"))
+                if code == "1":
+                    if current:
+                        groups.append(current)
+                    current = [record]
+                elif current:
+                    current.append(record)
+                    if code == "2":
+                        groups.append(current)
+                        current = []
+            if current:
+                groups.append(current)
+            work["timeRecord"] = [r for g in groups if g[0]["time"][:10] == work["date"] for r in g]
+        except (ValueError, TypeError, KeyError):
+            work["timeRecord"] = None
     seen = set()
     for p in plans:
         k = (p["employeeKey"], p["date"])
@@ -168,7 +273,9 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
         if any(f in r and number(r[f]) is None for f in ("assigned", "unassigned", "workingdayCount", "workingDayCount", "workingCount")):
             invalid_month.add(r["employeeKey"])
     return dict(persons=persons, period=period, days=list(by.values()), monthly_keys=set(keys),
-                uniform=rest.period_uniform(monthly), bad=bad, invalid_month=invalid_month)
+                uniform=rest.period_uniform(monthly), bad=bad, invalid_month=invalid_month,
+                blocks={kind: {k: work_blocks(v, kind) for k, v in rows.items()}
+                        for kind, rows in (("plan", plan_by), ("actual", work_by))})
 
 
 
@@ -305,6 +412,19 @@ def build(client, division, months, now, roles):
                     r["flags"] = sorted(set(flags + ["職種・勤務形態は要確認"]))
                     p = next(p for m in [ym] + sorted(supplying - {ym}) for p in got[m]["persons"] if p["employee_key"] == key)
                     r["code"] = p["code"]
+                    r["work_blocks"] = []
+                    r["day_divisions"] = []
+                    for i, day in enumerate(t["days"]):
+                        item = raw.get(day["date"])
+                        dv = item.get(field) if item else UNKNOWN_DIV
+                        r["day_divisions"].append(dict(code=dv, name=next(
+                            (str(x.get("name") or "") for x in divisions if str(x.get("code")) == dv), "")))
+                        blocks = got[item["ym"]]["blocks"][kind].get((key, day["date"])) if item else None
+                        if r["hours"][i] == 0:
+                            blocks = []
+                        elif r["hours"][i] is None:
+                            blocks = None
+                        r["work_blocks"].append(blocks)
                 t["night"] = []
                 for d in t["days"]:
                     n, uncertain = 0, False
