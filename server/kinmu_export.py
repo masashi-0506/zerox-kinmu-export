@@ -398,7 +398,10 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
             block_reasons[kind][key] = next(iter(reasons), None)
     return dict(persons=persons, period=period, days=list(by.values()), monthly_keys=set(keys),
                 uniform=rest.period_uniform(monthly), bad=bad, invalid_month=invalid_month,
-                blocks=blocks, block_reasons=block_reasons)
+                blocks=blocks, block_reasons=block_reasons,
+                sources={kind: {k: {"error": bool(v.get("isError")) if kind == "actual" else False}
+                                for k,v in rows.items()}
+                         for kind,rows in (("plan",plan_by),("actual",work_by))})
 
 
 
@@ -541,6 +544,8 @@ def build(client, division, months, now, roles, diagnostics=None):
                     p = next(p for m in [ym] + sorted(supplying - {ym}) for p in got[m]["persons"] if p["employee_key"] == key)
                     r["code"] = p["code"]
                     r["work_blocks"] = []
+                    r["unknown_reasons"] = []
+                    r["day_has_row"] = []
                     r["break_estimated"] = []
                     r["break_estimated_from"] = []
                     r["day_divisions"] = []
@@ -550,10 +555,27 @@ def build(client, division, months, now, roles, diagnostics=None):
                         r["day_divisions"].append(dict(code=dv, name=next(
                             (str(x.get("name") or "") for x in divisions if str(x.get("code")) == dv), "")))
                         blocks = got[item["ym"]]["blocks"][kind].get((key, day["date"])) if item else None
+                        raw_blocks = blocks
                         if r["hours"][i] == 0:
                             blocks = []
                         elif r["hours"][i] is None:
                             blocks = None
+                        source = got[item["ym"]]["sources"][kind].get((key,day["date"])) if item else None
+                        r["day_has_row"].append(source is not None)
+                        causes = []
+                        if source is None:
+                            if blocks is None or r["hours"][i] is None:
+                                causes.append("norow")
+                        else:
+                            if source["error"]:
+                                causes.append("error")
+                            if dv == UNKNOWN_DIV:
+                                causes.append("division")
+                            if (key,day["date"]) in got[item["ym"]]["bad"][kind] or raw_blocks is None and not source["error"]:
+                                causes.append("unreadable")
+                            if r["hours"][i] is None and not causes:
+                                causes.append("unreadable")
+                        r["unknown_reasons"].append(sorted(set(causes)))
                         r["work_blocks"].append(blocks)
                         block_reason = got[item["ym"]]["block_reasons"][kind].get((key, day["date"])) if item else None
                         estimated = blocks is not None and block_reason in ESTIMATED_REASONS.values()
@@ -566,6 +588,19 @@ def build(client, division, months, now, roles, diagnostics=None):
                             if item and (key, day["date"]) in got[item["ym"]]["bad"][kind]:
                                 reason = "実績分数不明" if kind == "actual" else "予定の時刻不明"
                             diagnostics[("予定" if kind == "plan" else "実績") + "_" + (reason or "所属・時間不明")] += 1
+                    # 日付をまたぐ重なりも、両方の日の理由に残す。既存の時間は変えない。
+                    occupied = []
+                    for i,blocks in enumerate(r["work_blocks"]):
+                        for block in blocks or []:
+                            a,b = (datetime.fromisoformat(block[k]) for k in ("start","end"))
+                            for old_a,old_b,old_i in occupied:
+                                if a < old_b and old_a < b:
+                                    for day_index in (old_i,i):
+                                        r["unknown_reasons"][day_index] = sorted(set(r["unknown_reasons"][day_index]+["overlap"]))
+                            occupied.append((a,b,i))
+                    r["no_daily_rows"] = not any(r["day_has_row"])
+                    if r["no_daily_rows"]:
+                        r["unknown_reasons"] = [["norow"] for _ in range(28)]
                 t["night"] = []
                 for d in t["days"]:
                     n, uncertain = 0, False

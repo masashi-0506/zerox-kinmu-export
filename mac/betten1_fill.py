@@ -93,6 +93,11 @@ def daytime(blocks, ds):
 
 
 def allocate(table, config):
+    try:
+        from mac.unknown_policy import prepare_table
+    except ModuleNotFoundError:
+        from unknown_policy import prepare_table
+    table = prepare_table(table,table["days"][0]["date"][:7],config)
     c = settings(config)
     rows = table["rows"]
     names = [norm(r["name"]) for r in rows]
@@ -101,7 +106,7 @@ def allocate(table, config):
     if any(n not in names for n in [c["manager"], c["sabikan"]] + c["nurses"] + c["exclude"]):
         raise DraftError("設定の名前が月のJSONに見つかりません。名前の設定を確かめてください")
     people = {}
-    unknown, notes = {}, ["下書き。1〜28日。22〜翌5時は数えません。"]
+    unknown, notes = {}, ["下書き。1〜28日。22〜翌5時は数えません。"] + table.get("policy_notes",[])
     assignments = defaultdict(lambda: defaultdict(lambda: [0]*28))
     for r in rows:
         n = norm(r["name"])
@@ -188,6 +193,8 @@ def allocate(table, config):
     for n, person in people.items():
         if n in c["exclude"]:
             notes.append(f"{person['row']['name']}：対象外" + (f"。?の日 {','.join(map(str, unknown[n]))}日" if unknown[n] else ""))
+        elif person["row"].get("suppressed_no_rows"):
+            continue
         elif not any(n in group for group in assignments.values()) and not unknown[n]:
             blocks = [b for day in person["row"]["work_blocks"] if day for b in day]
             if "他" in person["row"]["hours"]:

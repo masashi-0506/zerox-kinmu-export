@@ -105,7 +105,7 @@ def content(data, m, kind):
     header = ["職種", "勤務形態", "氏名"] + [f"{i}日\n{d['weekday']}" for i, d in enumerate(t["days"], 1)] + ["4週の合計", "週平均の勤務時間", "常勤換算後の人数", "確認\n○・直し"]
     rows = []
     extra = []
-    for i, r in enumerate(t["rows"], 1):
+    for i, r in enumerate((r for r in t["rows"] if not r.get("suppressed_no_rows")), 1):
         rows.append([r["role"], r["work_style"] + " 要確認", r["name"]] + [hours(x) for x in r["hours"]] +
                     [summary_hours(r["total"]), summary_hours(r["weekly"]), value(r["fte"]), ""])
         marks = list(r["flags"])
@@ -113,7 +113,7 @@ def content(data, m, kind):
             if r[flag]:
                 marks.append(label)
         extra.append(f"{i}行目　職員番号：{r['code']}　職種の月：{r['role_month'] or 'なし'}　写し：{r['role_copied_at'] or 'なし'}　" + "／".join(dict.fromkeys(marks)))
-    notes = NOTES + m["notes"] + t["notes"]
+    notes = NOTES + m["notes"] + t["notes"] + t.get("policy_notes",[])
     if not t["month_ok"]:
         notes = notes + ["月の期間や読み取りの確かめがそろわないため、判定できない箇所があります。"]
     return t, title, header, rows, notes + extra
@@ -202,8 +202,14 @@ def make_html(data, path):
 </style><body>''' + ''.join(pages) + '</body></html>', encoding="utf-8")
 
 
-def create(data, outdir):
+def create(data, outdir, config=None):
     validate(data)
+    if config is not None:
+        try:
+            from mac.unknown_policy import prepare
+        except ModuleNotFoundError:
+            from unknown_policy import prepare
+        data = prepare(data,config)
     outdir = Path(outdir)
     targets = [outdir / "kinmu_draft.xlsx", outdir / "kinmu_draft.html"]
     if any(p.exists() for p in targets):
@@ -234,11 +240,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="参考様式10の下書きを作ります")
     parser.add_argument("json_file", help="サーバーから読んだJSON")
     parser.add_argument("output_dir", help="新しい出力先のフォルダ")
+    parser.add_argument("--settings", help="支払済みの月を決める、Macだけの設定JSON")
     args = parser.parse_args(argv)
     try:
         with open(args.json_file, encoding="utf-8") as f:
             data = json.load(f, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("数の形")))
-        create(data, args.output_dir)
+        config = None
+        if args.settings:
+            with open(args.settings, encoding="utf-8") as f:
+                config = json.load(f)
+        create(data, args.output_dir, config)
     except Exception:
         print("種類：下書き作成失敗 件数：1", file=sys.stderr)
         return 1

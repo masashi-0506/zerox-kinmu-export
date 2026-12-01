@@ -39,6 +39,9 @@ def data():
     for t in d["months"][0]["kinds"].values():
         t["rows"] = t["rows"][:11]
         for i,r in enumerate(t["rows"],1):
+            # サーバーの見本とは別の勤務に作り直すので、日ごとの理由の印も外す。
+            for key in ("unknown_reasons","day_has_row","no_daily_rows"):
+                r.pop(key,None)
             r.update(name=name(i), hours=[8]+[0]*27, work_blocks=[[block()]]+[[] for _ in range(27)],
                      day_divisions=[dict(code="2000",name="見本の事業所") for _ in range(28)])
     return d
