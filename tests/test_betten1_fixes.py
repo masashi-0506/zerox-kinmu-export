@@ -52,7 +52,7 @@ class RoundingTests(unittest.TestCase):
                 b=export.work_blocks(actual(target),'actual')
                 self.assertIsNotNone(b)
                 self.assertAlmostEqual(duration(b),target)
-        for target in (419.99,540.01):
+        for target in (540.01,):
             reasons=Counter()
             self.assertIsNone(export.work_blocks(actual(target),'actual',reasons))
             self.assertEqual(reasons,{'実績分数との差が60分超':1})

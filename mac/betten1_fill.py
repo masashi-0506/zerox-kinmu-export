@@ -107,6 +107,11 @@ def allocate(table, config):
         n = norm(r["name"])
         if len(r.get("work_blocks", [])) != 28 or len(r.get("day_divisions", [])) != 28:
             raise DraftError("勤務の時刻がある新しいJSONを使ってください")
+        estimated = r.get("break_estimated", [False]*28)
+        if not isinstance(estimated, list) or len(estimated) != 28 or any(type(v) is not bool for v in estimated):
+            raise DraftError("休憩の印の形が違います。新しいJSONを確かめてください")
+        if any(estimated):
+            notes.append(f"{r['name']}：休憩の場所を推し量った日 {','.join(str(i+1) for i,v in enumerate(estimated) if v)}日")
         pools, bad, lost = [], set(), []
         # 丸める前・夜間を除く前の時刻で重なりを調べ、両方の日を不明にする。
         intervals, overlap = [], set()

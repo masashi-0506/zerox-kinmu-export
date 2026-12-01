@@ -56,7 +56,43 @@ def role_snapshot(months, path="/var/lib/zerox-kintai/kintai.sqlite3"):
     return result
 
 
-def work_blocks(item, kind, reasons=None):
+def subtract_breaks(blocks, pauses):
+    """勤務に重なる部分だけを抜く。休憩同士の重なりは二重に引かない。"""
+    for start, end in sorted(pauses):
+        revised = []
+        for a,b in blocks:
+            s,e = max(a,start), min(b,end)
+            if s < e:
+                revised.extend((x,y) for x,y in ((a,s),(e,b)) if x < y)
+            else:
+                revised.append((a,b))
+        blocks = revised
+    return blocks
+
+
+def subtract_daytime(blocks, difference):
+    """日中の終わり側から引き、日中がなくなっても残る分だけ夜間から引く。"""
+    pauses = []
+    for a,b in reversed(blocks):
+        day = b.replace(hour=0,minute=0,second=0,microsecond=0)
+        while day+timedelta(days=1) > a and difference > timedelta():
+            s,e = max(a,day+timedelta(hours=5)), min(b,day+timedelta(hours=22))
+            if s < e:
+                cut = min(difference,e-s)
+                pauses.append((e-cut,e))
+                difference -= cut
+            day -= timedelta(days=1)
+    blocks = subtract_breaks(blocks,pauses)
+    # 日中より差が大きい場合も、日中は0のまま合計をtotalWorkにそろえる。
+    for i in range(len(blocks)-1,-1,-1):
+        a,b = blocks[i]
+        cut = min(difference,b-a)
+        blocks[i] = (a,b-cut)
+        difference -= cut
+    return [(a,b) for a,b in blocks if a < b]
+
+
+def work_blocks(item, kind, reasons=None, schedule=None):
     """日付つきの勤務と休憩を写す。理由には決まった文だけを使う。"""
     def unknown(reason):
         if reasons is not None:
@@ -128,8 +164,26 @@ def work_blocks(item, kind, reasons=None):
             blocks = revised
         if kind == "actual":
             difference = sum((b-a for a,b in blocks), timedelta()) - timedelta(minutes=total)
-            if abs(difference) > timedelta(minutes=60):
+            if difference > timedelta() and isinstance(schedule, dict):
+                # 打刻済みの休憩を引いた後の勤務に、同じ日の予定の休憩を重ねる。
+                planned = schedule.get("breakSchedule")
+                located = []
+                for pause in (planned if isinstance(planned, list) else []):
+                    try:
+                        a,b = at(pause["start"]),at(pause["end"])
+                        if a < b:
+                            located.append((a,b))
+                    except (ValueError, TypeError, KeyError, OverflowError):
+                        continue
+                blocks = subtract_breaks(blocks,located)
+                difference = sum((b-a for a,b in blocks),timedelta()) - timedelta(minutes=total)
+            if difference < -timedelta(minutes=60):
                 return unknown("実績分数との差が60分超")
+            if difference > timedelta(minutes=60):
+                blocks = subtract_daytime(blocks,difference)
+                difference = timedelta()
+                if reasons is not None:
+                    reasons["休憩の場所を推し量った"] += 1
             if not blocks:
                 return unknown("休憩以外の勤務なし")
             if difference > timedelta():
@@ -330,7 +384,7 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
         blocks[kind], block_reasons[kind] = {}, {}
         for key, value in rows.items():
             reasons = Counter()
-            blocks[kind][key] = work_blocks(value, kind, reasons)
+            blocks[kind][key] = work_blocks(value, kind, reasons, schedule=plan_by.get(key) if kind == "actual" else None)
             block_reasons[kind][key] = next(iter(reasons), None)
     return dict(persons=persons, period=period, days=list(by.values()), monthly_keys=set(keys),
                 uniform=rest.period_uniform(monthly), bad=bad, invalid_month=invalid_month,
@@ -473,6 +527,7 @@ def build(client, division, months, now, roles, diagnostics=None):
                     p = next(p for m in [ym] + sorted(supplying - {ym}) for p in got[m]["persons"] if p["employee_key"] == key)
                     r["code"] = p["code"]
                     r["work_blocks"] = []
+                    r["break_estimated"] = []
                     r["day_divisions"] = []
                     for i, day in enumerate(t["days"]):
                         item = raw.get(day["date"])
@@ -485,6 +540,11 @@ def build(client, division, months, now, roles, diagnostics=None):
                         elif r["hours"][i] is None:
                             blocks = None
                         r["work_blocks"].append(blocks)
+                        block_reason = got[item["ym"]]["block_reasons"][kind].get((key, day["date"])) if item else None
+                        estimated = blocks is not None and block_reason == "休憩の場所を推し量った"
+                        r["break_estimated"].append(estimated)
+                        if diagnostics is not None and estimated:
+                            diagnostics["実績_休憩の場所を推し量った"] += 1
                         if diagnostics is not None and blocks is None:
                             reason = got[item["ym"]]["block_reasons"][kind].get((key, day["date"])) if item else "行なし"
                             if item and (key, day["date"]) in got[item["ym"]]["bad"][kind]:
