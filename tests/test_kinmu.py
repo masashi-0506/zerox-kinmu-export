@@ -205,7 +205,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.row(11)["role"], "職員でない")
         self.assertEqual(self.row(1)["role_month"], "2026-07")
         self.assertEqual(self.row(2)["role"], "")
-        self.assertEqual(kinmu.fte_sum(1, 840), 1.1)
+        self.assertEqual(kinmu.fte_sum(1, 960), 1.1)   # 960分÷4÷（40時間×60）＝0.1
 
     def test_success_and_failure_stdout(self):
         out, err = io.StringIO(), io.StringIO()
