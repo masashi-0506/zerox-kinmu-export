@@ -110,8 +110,15 @@ def allocate(table, config):
         estimated = r.get("break_estimated", [False]*28)
         if not isinstance(estimated, list) or len(estimated) != 28 or any(type(v) is not bool for v in estimated):
             raise DraftError("休憩の印の形が違います。新しいJSONを確かめてください")
-        if any(estimated):
-            notes.append(f"{r['name']}：休憩の場所を推し量った日 {','.join(str(i+1) for i,v in enumerate(estimated) if v)}日")
+        sources = r.get("break_estimated_from", [None]*28)
+        if (not isinstance(sources, list) or len(sources) != 28
+                or any(v not in (None,"night","day") for v in sources)
+                or "break_estimated_from" in r and any(bool(s) != v for s,v in zip(sources,estimated))):
+            raise DraftError("休憩の印の形が違います。新しいJSONを確かめてください")
+        for source,label in (("night","（夜中から）"),("day","（日中から）"),(None,"")):
+            days = [str(i+1) for i,(mark,where) in enumerate(zip(estimated,sources)) if mark and where == source]
+            if days:
+                notes.append(f"{r['name']}：休憩の場所を推し量った日{label} {','.join(days)}日")
         pools, bad, lost = [], set(), []
         # 丸める前・夜間を除く前の時刻で重なりを調べ、両方の日を不明にする。
         intervals, overlap = [], set()

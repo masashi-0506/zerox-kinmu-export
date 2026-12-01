@@ -17,7 +17,8 @@ from test_betten1_fixes import actual, duration
 from test_kinmu import client, transport, roles, NOW
 
 
-REASON = '休憩の場所を推し量った'
+REASON = '休憩の場所を推し量った（日中から）'
+NIGHT_REASON = '休憩の場所を推し量った（夜中から）'
 
 
 def pause(start='2026-07-01T12:00:00+09:00', end='2026-07-01T14:00:00+09:00'):
@@ -131,23 +132,23 @@ class AutoBreakTests(unittest.TestCase):
                             block('2026-07-02T03:00:00+09:00','2026-07-02T09:00:00+09:00')])
         self.assertFalse(counts)
 
-    def test_overnight_without_schedule_cuts_later_daytime_before_earlier_daytime(self):
+    def test_overnight_without_schedule_keeps_daytime_and_cuts_night_first(self):
         counts=Counter()
         b=export.work_blocks(shift(720,'2026-07-01T16:00:00+09:00','2026-07-02T09:00:00+09:00'),'actual',counts)
-        self.assertEqual(b,[block('2026-07-01T16:00:00+09:00','2026-07-01T21:00:00+09:00'),
-                            block('2026-07-01T22:00:00+09:00','2026-07-02T05:00:00+09:00')])
-        self.assertEqual(day_minutes(b),300)
+        self.assertEqual(b,[block('2026-07-01T16:00:00+09:00','2026-07-02T00:00:00+09:00'),
+                            block('2026-07-02T05:00:00+09:00','2026-07-02T09:00:00+09:00')])
+        self.assertEqual(day_minutes(b),600)
         self.assertEqual(duration(b),720)
-        self.assertEqual(counts,{REASON:1})
+        self.assertEqual(counts,{NIGHT_REASON:1})
 
-    def test_night_only_or_insufficient_daytime_stays_zero_daytime(self):
+    def test_night_only_or_short_daytime_uses_night_first(self):
         for start,end in (('2026-07-01T22:00:00+09:00','2026-07-02T05:00:00+09:00'),
                           ('2026-07-01T21:00:00+09:00','2026-07-02T05:00:00+09:00')):
             counts=Counter()
             b=export.work_blocks(shift(300,start,end),'actual',counts)
             self.assertEqual(duration(b),300)
-            self.assertEqual(day_minutes(b),0)
-            self.assertEqual(counts,{REASON:1})
+            self.assertEqual(day_minutes(b),0 if start[11:16]=="22:00" else 60)
+            self.assertEqual(counts,{NIGHT_REASON:1})
 
     def test_short_punched_work_still_obeys_sixty_minute_limit(self):
         for target,known in ((600,True),(601,False)):
@@ -176,8 +177,8 @@ class AutoBreakOutputTests(unittest.TestCase):
         t=d['months'][0]['kinds']['actual'];r=next(r for r in t['rows'] if r['key']=='1')
         self.assertEqual(r['break_estimated'],[True]+[False]*27)
         self.assertEqual(duration(r['work_blocks'][0]),720)
-        self.assertEqual(day_minutes(r['work_blocks'][0]),480)
-        self.assertIn('種類：実績_'+REASON+' 件数：1\n',err.getvalue())
+        self.assertEqual(day_minutes(r['work_blocks'][0]),600)
+        self.assertIn('種類：実績_'+NIGHT_REASON+' 件数：1\n',err.getvalue())
         self.assertNotIn('見本',err.getvalue());self.assertNotIn('2026',err.getvalue())
         for r in d['months'][0]['kinds']['plan']['rows']:
             self.assertEqual(r['break_estimated'],[False]*28)
@@ -186,8 +187,8 @@ class AutoBreakOutputTests(unittest.TestCase):
             fill.create(d,config(),src,target)
             wb=load_workbook(target)
             text=[cell.value for row in wb['2026-07実績'] for cell in row if cell.value]
-            self.assertIn(name(1)+'：休憩の場所を推し量った日 1日',text)
-            self.assertEqual(wb['2026-07実績']['W37'].value,8)
+            self.assertIn(name(1)+'：休憩の場所を推し量った日（夜中から） 1日',text)
+            self.assertEqual(wb['2026-07実績']['W37'].value,10)
             wb.close()
 
     def test_old_json_without_estimation_marker_still_works_and_bad_shape_stops(self):
@@ -203,6 +204,7 @@ class AutoBreakOutputTests(unittest.TestCase):
         t=data()['months'][0]['kinds']['actual']
         for r in t['rows']:
             r.update(work_blocks=[[] for _ in range(28)],hours=[0]*28,break_estimated=[False]*28)
+        for r in t['rows']:r.pop('break_estimated_from',None)
         for i in (0,3):t['rows'][i]['break_estimated'][2]=True
         result=fill.allocate(t,config())
         self.assertTrue(all(not group for group in result[1].values()))
