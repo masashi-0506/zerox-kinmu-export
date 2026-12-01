@@ -48,17 +48,23 @@ def template(path):
     wb=Workbook()
     ws=wb.active
     ws.title=fill.SHEET
-    for cell,value in {"B34":"従業者の勤務体制一覧表", "AY60":40, "D37":"管理者", "BE43":"=SUM(AY43:AY50)/AY60/4", "BE51":"=SUM(AY51:AY57)/AY60/4"}.items():
+    for cell,value in {"B34":"従業者の勤務体制一覧表", "AY60":40, "D37":"管理者", "BE43":"=SUM(AY43:AY50)/AY60/4", "BE51":"=SUM(AY51:AY57)/AY60/4", "BE65":"=SUM(BB65:BB79)/$AY$60"}.items():
         ws[cell]=value
     for row in [37,*range(38,58),*range(65,80)]:
         for col,formula in (("AY",f"=SUM(W{row}:AX{row})"),("BB",f"=AY{row}/4"),("BH",f"=BB{row}/$AY$60")):
             ws[f"{col}{row}"]=formula
-        if row not in (43,51):
+        if row not in (43,51,65):
             ws[f"BE{row}"]=f"=BB{row}/$AY$60"
     for row in (58,59,80):
         for col in ("W","AY","BB","BE","BH"):
-            ws[f"{col}{row}"]="=SUM(1,2)"
+            ws[f"{col}{row}"]=f"=SUM({col}{43 if row==58 else 37 if row==59 else 65}:{col}{57 if row in (58,59) else 79})"
     ws.merge_cells("P37:V37")
+    for row in list(range(43,58))+list(range(65,80)):
+        ws.merge_cells(f"P{row}:V{row}")
+    for start,end in ((43,50),(51,57),(65,79)):
+        ws.merge_cells(f"BE{start}:BG{end}")
+    ws.row_dimensions[79].height=24
+    ws.print_title_rows="34:36"
     ws.print_area="A1:BM80"
     ws.column_dimensions['P'].width=18
     wb.save(path)
@@ -93,7 +99,7 @@ class TimeTests(unittest.TestCase):
         rec=[dict(time=f"2026-07-01T{h}:00+09:00",code=c) for h,c in (("09:00","1"),("12:00","3"),("13:00","4"),("17:00","2"))]
         item=dict(totalWork=420,isError=False,timeRecord=rec)
         self.assertEqual(len(export.work_blocks(item,"actual")),2)
-        for change in (dict(totalWork=480),dict(isError=True),dict(timeRecord=rec[:-1]),dict(timeRecord=[])):
+        for change in (dict(totalWork=481),dict(isError=True),dict(timeRecord=rec[:-1]),dict(timeRecord=[])):
             self.assertIsNone(export.work_blocks({**item,**change},"actual"))
 
     def test_unknown_or_zero_and_bad_times(self):
@@ -203,15 +209,13 @@ class AllocationTests(unittest.TestCase):
         result=fill.allocate(t,config())
         self.assertEqual(len(result[1]['世話人']),1)
 
-    def test_overflow_stops_without_dropping_anyone(self):
+    def test_overflow_keeps_every_assignment(self):
         t=self.table()
         for i in range(13,32):
             r=copy.deepcopy(t['rows'][4]);r.update(key=str(i),name=name(i));t['rows'].append(r)
-        with self.assertRaisesRegex(ValueError,'世話人の行が足りません'):
-            fill.allocate(t,config())
+        self.assertGreater(len(fill.allocate(t,config())[1]['世話人']),8)
         c=config();c['users']={f'kubun{i}':0 for i in range(1,7)}
-        with self.assertRaisesRegex(ValueError,'加配する特定従業者の行が足りません'):
-            fill.allocate(t,c)
+        self.assertGreater(len(fill.allocate(t,c)[1]['加配する特定従業者']),15)
 
     def test_sabikan_fills_both_shortages_then_keeps_rest(self):
         t=self.table();t['rows']=t['rows'][:5]
@@ -231,12 +235,14 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(sum(result[1]['加配する特定従業者'][fill.norm(name(3))]),10)
         self.assertFalse(any(x[0]==fill.norm(name(5)) for x in result[-1]))
 
-    def test_overlapping_day_blocks_stop(self):
+    def test_overlapping_days_are_unknown_and_continue(self):
         t=self.table();r=t['rows'][0]
         r['work_blocks'][0]=[block("2026-07-01T16:00:00+09:00","2026-07-02T09:00:00+09:00")]
         r['work_blocks'][1]=[block("2026-07-02T08:00:00+09:00","2026-07-02T10:00:00+09:00")]
-        with self.assertRaisesRegex(ValueError,'重なっています'):
-            fill.allocate(t,config())
+        result=fill.allocate(t,config())
+        self.assertEqual(result[2][fill.norm(name(1))],[1,2])
+        self.assertFalse(any(x[0]==fill.norm(name(1)) for x in result[-1]))
+        self.assertTrue(any('勤務時刻の重なり' in note for note in result[3]))
 
     def test_invalid_settings(self):
         for change in (dict(full_hours=0),dict(full_hours=float('nan')),dict(service_type='不明'),dict(nurses='見本')):
@@ -249,6 +255,7 @@ class WorkbookTests(unittest.TestCase):
         d=data();c=config()
         for t in d['months'][0]['kinds'].values():
             r=t['rows'][4];r['work_blocks'][0]=None
+            t['rows'][5]['work_blocks'][1]=None
             r=t['rows'][0];r['type_name']='正社員';r['hours'][1]='他';r['day_divisions'][1]=dict(code='3000',name='見本の別事業所')
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             folder=Path(folder);src=folder/'見本.xlsx';out=folder/'下書き.xlsx';template(src)
@@ -286,7 +293,7 @@ class WorkbookTests(unittest.TestCase):
             fill.create(d,config(),src,out)
             wb=load_workbook(out)
             self.assertEqual(len([w for w in wb if w.sheet_state=='visible']),4)
-            ws=wb['2026-08予定'];self.assertEqual(ws['P37'].value,name(1));self.assertIsNone(ws['W37'].value)
+            ws=wb['2026-08予定'];self.assertIsNone(ws['P37'].value);self.assertIsNone(ws['W37'].value)
             wb.close()
 
     def test_failure_cleans_and_bad_template_stops(self):

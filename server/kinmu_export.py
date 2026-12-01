@@ -1,6 +1,7 @@
 """参考様式10の下書き。外の記録は読むだけ、計算はメモリだけ。"""
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 import json
 import logging
@@ -55,10 +56,14 @@ def role_snapshot(months, path="/var/lib/zerox-kintai/kintai.sqlite3"):
     return result
 
 
-def work_blocks(item, kind):
-    """日付つきの勤務と休憩を写す。時間の場所が分からなければ推測しない。"""
-    if item is None:
+def work_blocks(item, kind, reasons=None):
+    """日付つきの勤務と休憩を写す。理由には決まった文だけを使う。"""
+    def unknown(reason):
+        if reasons is not None:
+            reasons[reason] += 1
         return None
+    if item is None:
+        return unknown("行なし")
     try:
         def at(value):
             t = datetime.fromisoformat(value)
@@ -72,17 +77,24 @@ def work_blocks(item, kind):
             start, end = at(a), at(b)
             breaks = item.get("breakSchedule") or []
             if not isinstance(breaks, list):
-                return None
+                return unknown("休憩の場所不明")
             pauses = [(at(x["start"]), at(x["end"])) for x in breaks]
             blocks = [(start, end)]
         else:
-            if number(item.get("totalWork")) == 0:
+            total = number(item.get("totalWork"))
+            if total is None:
+                return unknown("実績分数不明")
+            if total == 0:
                 return []
-            if item.get("isError") or number(item.get("totalWork")) is None:
-                return None
+            if item.get("isError"):
+                return unknown("打刻エラーあり")
             records = item.get("timeRecord")
-            if not isinstance(records, list) or not records:
-                return None
+            if "timeRecord" not in item or records == []:
+                return unknown("打刻なし")
+            if records is None:
+                return unknown("打刻の時刻不明")
+            if not isinstance(records, list):
+                return unknown("打刻の形不明")
             blocks, pauses = [], []
             start = pause = None
             for r in sorted(records, key=lambda r: at(r["time"])):
@@ -98,15 +110,15 @@ def work_blocks(item, kind):
                     pauses.append((pause, t))
                     pause = None
                 else:
-                    return None
+                    return unknown("打刻の順序・種類不明")
             if start is not None or pause is not None or not blocks:
-                return None
+                return unknown("出退勤・休憩の片方なし")
         for a, b in blocks:
             if b <= a or b - a > timedelta(hours=48):
-                return None
+                return unknown("勤務の長さ不正")
         for a, b in sorted(pauses):
             if b <= a or not any(s <= a < b <= e for s, e in blocks):
-                return None
+                return unknown("休憩の範囲不正")
             revised = []
             for s, e in blocks:
                 if s <= a < b <= e:
@@ -114,11 +126,75 @@ def work_blocks(item, kind):
                 else:
                     revised.append((s, e))
             blocks = revised
-        if kind == "actual" and abs(sum((b-a).total_seconds()/60 for a,b in blocks) - number(item["totalWork"])) > 0.01:
-            return None
+        if kind == "actual":
+            difference = sum((b-a for a,b in blocks), timedelta()) - timedelta(minutes=total)
+            if abs(difference) > timedelta(minutes=60):
+                return unknown("実績分数との差が60分超")
+            if not blocks:
+                return unknown("休憩以外の勤務なし")
+            if difference > timedelta():
+                # まず最初の始まり、残りは後ろの終わりから縮める。休憩には広げない。
+                a,b = blocks[0]
+                cut = min(difference, b-a)
+                blocks[0] = (a+cut,b)
+                difference -= cut
+                for i in range(len(blocks)-1, 0, -1):
+                    a,b = blocks[i]
+                    cut = min(difference,b-a)
+                    blocks[i] = (a,b-cut)
+                    difference -= cut
+            elif difference < timedelta():
+                a,b = blocks[-1]
+                blocks[-1] = (a,b-difference)
+            blocks = [(a,b) for a,b in blocks if a < b]
         return [{"start": a.isoformat(), "end": b.isoformat()} for a, b in blocks]
     except (ValueError, TypeError, KeyError, OverflowError):
-        return None
+        return unknown("時刻・打刻の形不明")
+
+
+def join_records(works, events):
+    """読めない打刻の影響をその日と、その日をまたぐ勤務だけにとどめる。"""
+    by_day = {}
+    for key, records in events.items():
+        valid, bad = [], set()
+        for record, ds in records:
+            try:
+                t = datetime.fromisoformat(record["time"])
+                if t.tzinfo is None:
+                    raise ValueError()
+                valid.append((t, record))
+            except (ValueError, TypeError, KeyError):
+                bad.add(ds)
+        groups, current = [], []
+        for _, record in sorted(valid, key=lambda x: x[0]):
+            code = str(record.get("code"))
+            if code == "1":
+                if current:
+                    groups.append(current)
+                current = [record]
+            elif current:
+                current.append(record)
+                if code == "2":
+                    groups.append(current)
+                    current = []
+            else:
+                # その日の出勤がない打刻も、黙って捨てない。
+                bad.add(record["time"][:10])
+        if current:
+            groups.append(current)
+        for group in groups:
+            ds = group[0]["time"][:10]
+            end = group[-1]["time"][:10]
+            if any(ds <= d <= end for d in bad):
+                by_day[key, ds] = None
+            elif by_day.get((key, ds), []) is not None:
+                by_day.setdefault((key, ds), []).extend(group)
+        for ds in bad:
+            by_day[key, ds] = None
+    for work in works:
+        # 空の打刻欄があっても、別に読んだ打刻を使う。
+        if not work.get("timeRecord"):
+            work["timeRecord"] = by_day.get((work["employeeKey"], work["date"]), [])
 
 
 def read_month(client, ym, employees, divisions, today, division="2000"):
@@ -155,7 +231,7 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
             for record in person["timeRecord"]:
                 if not isinstance(record, dict):
                     raise ValueError("打刻の形")
-                events.setdefault(person.get("employeeKey"), []).append(record)
+                events.setdefault(person.get("employeeKey"), []).append((record, outer.get("date", "")))
     bad = {"plan": set(), "actual": set()}
     for response, inner, kind in ((daily, "dailyWorkings", "actual"), (schedules, "dailySchedules", "plan")):
         # まず構造だけを確かめる。値の不明は0とせず後で戻す。
@@ -182,30 +258,7 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
             raise ValueError("日ごとの確かめ")
     plans = report.flatten_days(schedules)
     works = report.flatten_days(daily)
-    # 退勤が翌日の答えにあっても、出勤した日の勤務として持つ。
-    for work in works:
-        if "timeRecord" in work:
-            continue
-        records = events.get(work["employeeKey"], [])
-        try:
-            ordered = sorted(records, key=lambda r: datetime.fromisoformat(r["time"]))
-            groups, current = [], []
-            for record in ordered:
-                code = str(record.get("code"))
-                if code == "1":
-                    if current:
-                        groups.append(current)
-                    current = [record]
-                elif current:
-                    current.append(record)
-                    if code == "2":
-                        groups.append(current)
-                        current = []
-            if current:
-                groups.append(current)
-            work["timeRecord"] = [r for g in groups if g[0]["time"][:10] == work["date"] for r in g]
-        except (ValueError, TypeError, KeyError):
-            work["timeRecord"] = None
+    join_records(works, events)
     seen = set()
     for p in plans:
         k = (p["employeeKey"], p["date"])
@@ -272,10 +325,17 @@ def read_month(client, ym, employees, divisions, today, division="2000"):
     for r in monthly:
         if any(f in r and number(r[f]) is None for f in ("assigned", "unassigned", "workingdayCount", "workingDayCount", "workingCount")):
             invalid_month.add(r["employeeKey"])
+    blocks, block_reasons = {}, {}
+    for kind, rows in (("plan", plan_by), ("actual", work_by)):
+        blocks[kind], block_reasons[kind] = {}, {}
+        for key, value in rows.items():
+            reasons = Counter()
+            blocks[kind][key] = work_blocks(value, kind, reasons)
+            block_reasons[kind][key] = next(iter(reasons), None)
     return dict(persons=persons, period=period, days=list(by.values()), monthly_keys=set(keys),
                 uniform=rest.period_uniform(monthly), bad=bad, invalid_month=invalid_month,
-                blocks={kind: {k: work_blocks(v, kind) for k, v in rows.items()}
-                        for kind, rows in (("plan", plan_by), ("actual", work_by))})
+                blocks=blocks, block_reasons=block_reasons)
+
 
 
 
@@ -292,7 +352,7 @@ def outside_employment(employee, start, end):
     return hired > end or (resigned is not None and resigned < start)
 
 
-def build(client, division, months, now, roles):
+def build(client, division, months, now, roles, diagnostics=None):
     from kintai import config, haichi, kinmu, rest, store
     if not re.fullmatch(r"\d+", division) or not months or len(set(months)) != len(months):
         raise ValueError("引数")
@@ -425,6 +485,11 @@ def build(client, division, months, now, roles):
                         elif r["hours"][i] is None:
                             blocks = None
                         r["work_blocks"].append(blocks)
+                        if diagnostics is not None and blocks is None:
+                            reason = got[item["ym"]]["block_reasons"][kind].get((key, day["date"])) if item else "行なし"
+                            if item and (key, day["date"]) in got[item["ym"]]["bad"][kind]:
+                                reason = "実績分数不明" if kind == "actual" else "予定の時刻不明"
+                            diagnostics[("予定" if kind == "plan" else "実績") + "_" + (reason or "所属・時間不明")] += 1
                 t["night"] = []
                 for d in t["days"]:
                     n, uncertain = 0, False
@@ -468,6 +533,9 @@ def main(argv=None, client=None, roles_reader=None, now=None):
             from kintai import config
             from kintai.kot import KotClient
             args = list(sys.argv[1:] if argv is None else argv)
+            show_diagnostics = "--diagnostics" in args
+            args = [a for a in args if a != "--diagnostics"]
+            diagnostics = Counter() if show_diagnostics else None
             if len(args) < 2:
                 raise ValueError("引数")
             division, months = args[0], args[1:]
@@ -475,8 +543,11 @@ def main(argv=None, client=None, roles_reader=None, now=None):
                 client = KotClient(config.read_cred("kot_token"))
             now = now or config.now_jst()
             roles = (roles_reader or role_snapshot)(months)
-            result = build(client, division, months, now, roles)
+            result = build(client, division, months, now, roles, diagnostics)
             encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+        if diagnostics is not None:
+            for reason, count in sorted(diagnostics.items()):
+                sys.stderr.write(f"種類：{reason} 件数：{count}\n")
         output.write(encoded)
         output.flush()
         return 0

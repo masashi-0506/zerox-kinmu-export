@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from copy import copy
 from collections import defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_CEILING
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -71,15 +73,13 @@ def daytime(blocks, ds):
     if blocks is None:
         return None, False
     pieces = []
-    previous = None
     lost = False
     for block in blocks:
         a, b = (datetime.fromisoformat(block[k]) for k in ("start", "end"))
         if (a.utcoffset() != timedelta(hours=9) or b.utcoffset() != timedelta(hours=9)
                 or a.date().isoformat() != ds and not (ds < a.date().isoformat() <= (datetime.fromisoformat(ds)+timedelta(days=1)).date().isoformat())
-                or b <= a or b-a > timedelta(hours=48) or previous is not None and a < previous):
+                or b <= a or b-a > timedelta(hours=48)):
             raise DraftError("勤務の時刻の形が違います")
-        previous = b
         day = a.replace(hour=0, minute=0, second=0, microsecond=0)
         while day < b:
             s, e = max(a, day+timedelta(hours=5)), min(b, day+timedelta(hours=22))
@@ -107,27 +107,33 @@ def allocate(table, config):
         n = norm(r["name"])
         if len(r.get("work_blocks", [])) != 28 or len(r.get("day_divisions", [])) != 28:
             raise DraftError("勤務の時刻がある新しいJSONを使ってください")
-        pools, bad, lost = [], [], []
-        occupied = []
+        pools, bad, lost = [], set(), []
+        # 丸める前・夜間を除く前の時刻で重なりを調べ、両方の日を不明にする。
+        intervals, overlap = [], set()
         for i, blocks in enumerate(r["work_blocks"]):
-            if r["hours"][i] == "他":
-                if blocks is None:
-                    bad.append(i+1)
-                pools.append([])
-                continue
             segments, remainder = daytime(blocks, table["days"][i]["date"])
+            if blocks is not None:
+                for block in blocks:
+                    a,b = (datetime.fromisoformat(block[k]) for k in ("start", "end"))
+                    for old_a,old_b,old_i in intervals:
+                        if a < old_b and old_a < b:
+                            overlap.update((i+1,old_i+1))
+                    intervals.append((a,b,i))
             if segments is None or r["hours"][i] is None:
-                bad.append(i+1)
+                bad.add(i+1)
                 segments = []
-            for s,e in segments:
-                if any(s < old_e and old_s < e for old_s,old_e in occupied):
-                    raise DraftError("同じ人の勤務時刻が日をまたいで重なっています。時刻を確かめてください")
-                occupied.append((s,e))
+            if r["hours"][i] == "他":
+                segments = []
             if remainder:
                 lost.append(i+1)
             pools.append(segments)
+        bad.update(overlap)
+        for day in bad:
+            pools[day-1] = []
+        if overlap:
+            notes.append(f"{r['name']}：勤務時刻の重なり。?の日 {','.join(map(str, sorted(overlap)))}日（時間は当てていません）")
         people[n] = {"row": r, "pool": pools}
-        unknown[n] = bad
+        unknown[n] = sorted(bad)
         if lost:
             notes.append(f"{r['name']}：30分未満の端は数えていません（{','.join(map(str, lost))}日）")
     need = requirements(c)
@@ -165,24 +171,136 @@ def allocate(table, config):
             continue
         role = "管理者" if n == c["manager"] else "サービス管理責任者" if n == c["sabikan"] else "加配する特定従業者"
         take(n, role, available(n))
-        # 不明だけの人も表から落とさない。
-        if unknown[n] or n in (c["manager"], c["sabikan"]):
-            if not any(n in group for group in assignments.values()):
-                assignments[role][n]
         if unknown[n]:
             notes.append(f"{people[n]['row']['name']}：?の日 {','.join(map(str, unknown[n]))}日")
-    for n in c["exclude"]:
-        if unknown[n]:
-            notes.append(f"{people[n]['row']['name']}：対象外。?の日 {','.join(map(str, unknown[n]))}日")
-    for role, group in assignments.items():
-        if len(group) > len(ROLES[role]):
-            raise DraftError(f"{role}の行が足りません（必要{len(group)}行・用意{len(ROLES[role])}行）。人を落とさず作成を止めました")
+    for n, person in people.items():
+        if n in c["exclude"]:
+            notes.append(f"{person['row']['name']}：対象外" + (f"。?の日 {','.join(map(str, unknown[n]))}日" if unknown[n] else ""))
+        elif not any(n in group for group in assignments.values()) and not unknown[n]:
+            blocks = [b for day in person["row"]["work_blocks"] if day for b in day]
+            if "他" in person["row"]["hours"]:
+                label = "他の事業所のみ"
+            elif blocks and all(not daytime([b], datetime.fromisoformat(b["start"]).date().isoformat())[0]
+                                and not daytime([b], datetime.fromisoformat(b["start"]).date().isoformat())[1] for b in blocks):
+                label = "夜勤だけ"
+            elif blocks:
+                label = "30分未満など"
+            else:
+                label = "勤務なし"
+            notes.append(f"{person['row']['name']}：日中の時間なし（{label}）")
     return people, assignments, unknown, notes, audit
+
+
+def shift_range(value, index, count):
+    """挿入位置の参照を動かす。段の終わりまでの縦の範囲は広げる。"""
+    cell = re.compile(r"(\$?[A-Za-z]{1,3})(\$?)([1-9][0-9]*)")
+    parts = value.split(":")
+    matches = [cell.fullmatch(p) for p in parts]
+    row_only = all(re.fullmatch(r"\$?[1-9][0-9]*", p) for p in parts)
+    if not all(matches) and not row_only:
+        return value
+    rows = [int(m[3]) for m in matches] if all(matches) else [int(p.lstrip("$")) for p in parts]
+    moved = [r+count if r >= index else r for r in rows]
+    if len(rows) == 2 and rows[0] < rows[1] and rows[1] == index-1:
+        moved[1] += count
+    if all(matches):
+        return ":".join(f"{m[1]}{m[2]}{r}" for m,r in zip(matches,moved))
+    return ":".join(("$" if p.startswith("$") else "")+str(r) for p,r in zip(parts,moved))
+
+
+def shift_formula(formula, title, index, count):
+    """文字列や別シートの参照を変えず、同じシートのセル参照だけ直す。"""
+    from openpyxl.formula.tokenizer import Tokenizer
+    tokens = Tokenizer(formula).items
+    for token in tokens:
+        if token.type == "OPERAND" and token.subtype == "RANGE":
+            qualifier, sep, address = token.value.rpartition("!")
+            if sep and qualifier.strip("'").replace("''", "'") != title:
+                continue
+            token.value = (qualifier+sep if sep else "") + shift_range(address, index, count)
+        elif token.type == "FUNC" and token.subtype == "OPEN" and token.value.upper() in ("INDIRECT(", "OFFSET("):
+            raise DraftError("行の追加に合わせられない式があります（INDIRECT・OFFSET）。ひな形の式を確かめてください")
+    return "="+"".join(t.value for t in tokens)
+
+
+def print_ranges(ws):
+    # openpyxlの版によって文字列で返る場合にも合わせる。
+    return re.findall(r"\$?[A-Za-z]+\$?[0-9]+:\$?[A-Za-z]+\$?[0-9]+", str(ws.print_area)) if ws.print_area else []
+
+
+def insert_staff_rows(ws, index, count):
+    """行・式・結合・高さ・印刷範囲を、まとめて移動して広げる。"""
+    from openpyxl.formula.translate import Translator
+    from openpyxl.utils import get_column_letter
+    merges = list(ws.merged_cells.ranges)
+    # 縦の結合は段の終わりまで広げ、横の結合は追加した行にも写す。
+    new_merges = [shift_range(str(r), index, count) for r in merges]
+    horizontal = [r for r in merges if r.min_row == r.max_row == index-1]
+    for row in range(index,index+count):
+        new_merges.extend(f"{get_column_letter(r.min_col)}{row}:{get_column_letter(r.max_col)}{row}" for r in horizontal)
+    for r in merges:
+        ws.unmerge_cells(str(r))
+    heights = {r: copy(d) for r,d in ws.row_dimensions.items()}
+    area = [shift_range(str(r),index,count) for r in print_ranges(ws)] if ws.print_area else []
+    ws.insert_rows(index,count)
+    # insert_rows は絶対参照もSUMの範囲も直さないので、全ての式の参照を直す。
+    for row in ws:
+        for cell in row:
+            if cell.data_type == "f":
+                cell.value = shift_formula(cell.value,ws.title,index,count)
+    ws.row_dimensions.clear()
+    for old, dimension in heights.items():
+        new = old+count if old >= index else old
+        dimension.index = new
+        ws.row_dimensions[new] = dimension
+    source = index-1
+    for row in range(index,index+count):
+        if source in ws.row_dimensions:
+            dim = copy(ws.row_dimensions[source])
+            dim.index = row
+            ws.row_dimensions[row] = dim
+        for col in range(1,ws.max_column+1):
+            a,b = ws.cell(source,col),ws.cell(row,col)
+            b._style = copy(a._style)
+            b.value = Translator(a.value,origin=a.coordinate).translate_formula(b.coordinate) if a.data_type == "f" else a.value
+            if a.comment:
+                b.comment = copy(a.comment)
+    for r in new_merges:
+        ws.merge_cells(r)
+    ws.print_area = area
+    if ws.print_title_rows:
+        ws.print_title_rows = shift_range(ws.print_title_rows,index,count)
+    for brk in ws.row_breaks.brk:
+        if brk.id >= index:
+            brk.id += count
+
+
+def expand_sections(ws, assigned):
+    """世話人・生活支援員・加配の行を必要な数だけ増やす。"""
+    slots = {role: list(rows) for role,rows in ROLES.items()}
+    insertions = []
+    def moved(original):
+        return original + sum(count for at,count in insertions if original >= at)
+    for role in ("世話人", "生活支援員", "加配する特定従業者"):
+        extra = len(assigned[role]) - len(slots[role])
+        if extra <= 0:
+            continue
+        original_index = ROLES[role][-1]+1
+        index = moved(original_index)
+        insert_staff_rows(ws,index,extra)
+        for rows in slots.values():
+            for i,row in enumerate(rows):
+                if row >= index:
+                    rows[i] = row+extra
+        slots[role].extend(range(index,index+extra))
+        insertions.append((original_index,extra))
+    return slots,moved
 
 
 def fill_sheet(ws, month, kind, config, result, concurrent):
     people, assigned, unknown, notes, _ = result
     c = settings(config)
+    slots_by_role, moved = expand_sections(ws, assigned)
     def put(row, col, value):
         cell = ws.cell(row, col)
         if cell.data_type == "f":
@@ -197,11 +315,11 @@ def fill_sheet(ws, month, kind, config, result, concurrent):
         put(6,col,float(c["users"][f"kubun{i}"]))
     put(14,4,"○")
     put(34,2,f"従業者の勤務体制一覧表  {int(month['ym'][:4])}年{int(month['ym'][5:])}月")
-    put(60,51,float(c["full_hours"]))
+    put(moved(60),51,float(c["full_hours"]))
     for i,d in enumerate(month["kinds"][kind]["days"]):
-        for row in (36,64):
+        for row in (moved(36),moved(64)):
             put(row,23+i,d["weekday"])
-    for role, slots in ROLES.items():
+    for role, slots in slots_by_role.items():
         for row in slots:
             for col in [4,10,13,16,*range(23,51),63]:
                 put(row,col,None)
@@ -216,8 +334,8 @@ def fill_sheet(ws, month, kind, config, result, concurrent):
                 put(row,col,v)
             for i,v in enumerate(values):
                 put(row,23+i,v or None)
-    # ひな形の既存の行と式には触れず、その下に確認事項を置く。
-    first = max(83,ws.max_row+2)
+    # 追加した行も含む表の下に、確認事項を置く。
+    first = max(moved(83),ws.max_row+2)
     for i,note in enumerate(notes):
         put(first+i,2,note)
     if ws.print_area:
@@ -266,6 +384,9 @@ def create(data, config, template, output):
         for m,k,result in prepared:
             ws = wb.copy_worksheet(source)
             ws.title = m["ym"]+("予定" if k == "plan" else "実績")
+            ws.print_area = print_ranges(source)
+            ws.print_title_rows = source.print_title_rows
+            ws.print_title_cols = source.print_title_cols
             fill_sheet(ws,m,k,config,result,month_other[m["ym"]] | {n for n, roles in month_roles[m["ym"]].items() if len(roles)>1})
         # ほかのシートは式の参照先かもしれないので残す。ひな形シートも残して隠す。
         source.sheet_state = "hidden"
